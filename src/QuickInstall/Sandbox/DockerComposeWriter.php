@@ -65,16 +65,27 @@ class DockerComposeWriter
 		}
 
 		$path = $this->project->runtimePath($name) . '/Dockerfile';
-		if (is_file($path) && !is_link($path) && file_get_contents($path) === $this->dockerfile($board, true))
+		if (!is_file($path) || is_link($path))
+		{
+			return;
+		}
+
+		$contents = file_get_contents($path);
+		if ($contents !== false && $this->normalizeLineEndings($contents) === $this->normalizeLineEndings($this->dockerfile($board, true)))
 		{
 			$this->writeFile($path, $this->dockerfile($board));
 		}
 	}
 
+	private function normalizeLineEndings(string $contents): string
+	{
+		return str_replace(["\r\n", "\r"], "\n", $contents);
+	}
+
 	private function writeFile(string $path, string $contents): void
 	{
 		// Containers execute these files as Linux files even when generated on Windows.
-		$contents = str_replace(["\r\n", "\r"], "\n", $contents);
+		$contents = $this->normalizeLineEndings($contents);
 		if (file_put_contents($path, $contents, LOCK_EX) !== strlen($contents))
 		{
 			throw new RuntimeException("Unable to write runtime file: $path");
