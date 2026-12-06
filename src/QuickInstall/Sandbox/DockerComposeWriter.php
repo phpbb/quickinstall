@@ -56,6 +56,21 @@ class DockerComposeWriter
 		];
 	}
 
+	/** Updates an existing PHP 7.4 Dockerfile if it still matches the old template. */
+	public function upgradeBullseyeDockerfile(string $name, array $board): void
+	{
+		if (!$this->usesBullseyeArchive($board['php'] ?? ''))
+		{
+			return;
+		}
+
+		$path = $this->project->runtimePath($name) . '/Dockerfile';
+		if (is_file($path) && !is_link($path) && file_get_contents($path) === $this->dockerfile($board, true))
+		{
+			$this->writeFile($path, $this->dockerfile($board));
+		}
+	}
+
 	private function writeFile(string $path, string $contents): void
 	{
 		// Containers execute these files as Linux files even when generated on Windows.
@@ -272,10 +287,18 @@ APACHE;
 		) . '"';
 	}
 
-	private function dockerfile(array $config): string
+	private function dockerfile(array $config, bool $beforeBullseyeArchive = false): string
 	{
 		$extensionInstall = $config['db'] === 'postgres' ? 'docker-php-ext-install pgsql pdo_pgsql' : 'docker-php-ext-install mysqli pdo_mysql';
 		$aptSourceSetup = $this->aptSourceSetup($config['php']);
+		if (!$beforeBullseyeArchive && $this->usesBullseyeArchive($config['php']))
+		{
+			$aptSourceSetup = "printf '%s\\n' \\\n"
+				. "        'deb https://archive.debian.org/debian bullseye main' \\\n"
+				. "        'deb https://archive.debian.org/debian bullseye-updates main' \\\n"
+				. "        'deb https://archive.debian.org/debian-security bullseye-security main' > /etc/apt/sources.list \\\n"
+				. "    && ";
+		}
 		$sodiumInstall = version_compare($config['php'], '7.2', '>=') ? "    && if ! php -m | grep -qi '^sodium$'; then docker-php-ext-install sodium; fi \\\n" : '';
 		$requiredExtensions = version_compare($config['php'], '7.2', '>=') ? 'PDO zip zlib sodium json mbstring' : 'PDO zip zlib json mbstring';
 		$packages = version_compare($config['php'], '7.2', '>=') ? 'git unzip libonig-dev libpq-dev libsodium-dev libzip-dev zlib1g-dev' : 'git unzip libonig-dev libpq-dev libzip-dev zlib1g-dev';
@@ -293,6 +316,11 @@ RUN {$aptSourceSetup}apt-get update \\
     && rm -rf /var/lib/apt/lists/*
 
 DOCKERFILE;
+	}
+
+	private function usesBullseyeArchive(string $phpVersion): bool
+	{
+		return preg_match('/^7\.4(?:\.\d+)?$/D', $phpVersion) === 1;
 	}
 
 	private function aptSourceSetup(string $phpVersion): string

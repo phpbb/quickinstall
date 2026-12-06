@@ -27,11 +27,11 @@ class ProcessRunner
 	}
 
 	/** Streams a command and throws when it fails or times out. */
-	public function run(array $command, ?string $cwd = null): void
+	public function run(array $command, ?string $cwd = null, bool $includeStreamedDiagnostics = false): void
 	{
 		$displayCommand = array_map([$this, 'redactArgument'], $command);
 		$this->output->write('$ ' . implode(' ', array_map('escapeshellarg', $displayCommand)) . "\n");
-		$streamOutput = $this->output instanceof StreamOutput;
+		$streamOutput = $this->output instanceof StreamOutput && !$includeStreamedDiagnostics;
 		$result = $streamOutput ? $this->runWithStreamOutput($command, $cwd) : $this->execute($command, true, $cwd);
 		if ($result['exit_code'] !== 0)
 		{

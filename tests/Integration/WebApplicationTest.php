@@ -567,7 +567,8 @@ class WebApplicationTest extends TestCase
 	private function addDownloadedSource(Project $project, string $key): void
 	{
 		$sourcePath = $project->sourcePath($key);
-		mkdir($sourcePath, 0775, true);
+		mkdir($sourcePath . '/vendor', 0775, true);
+		file_put_contents($sourcePath . '/vendor/autoload.php', '<?php');
 		file_put_contents($sourcePath . '/common.php', '<?php');
 		$project->writeJson('sources.json', [
 			$key => [

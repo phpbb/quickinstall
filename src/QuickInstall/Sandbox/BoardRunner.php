@@ -31,6 +31,7 @@ class BoardRunner
 	public function start(string $name): void
 	{
 		$board = $this->project->board($name);
+		(new DockerComposeWriter($this->project))->upgradeBullseyeDockerfile($name, $board);
 		$this->run(['docker', 'compose', '-f', $this->project->composePath($name), 'up', '--build', '-d', '--force-recreate', '--remove-orphans', 'web']);
 		$this->output->write("Waiting for phpBB install to finish...\n");
 		$this->waitUntilInstalled($name);

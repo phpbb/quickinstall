@@ -107,6 +107,24 @@ class ProcessRunnerTest extends TestCase
 		}
 	}
 
+	public function testStreamedDiagnosticsCanBeIncludedInFailure(): void
+	{
+		$stderr = fopen('php://memory', 'w+b');
+		$runner = new ProcessRunner(new StreamOutput(fopen('php://memory', 'w+b'), $stderr));
+
+		try
+		{
+			$runner->run([PHP_BINARY, '-r', 'fwrite(STDERR, "Composer diagnostic"); exit(1);'], null, true);
+			self::fail('Expected command failure.');
+		}
+		catch (RuntimeException $e)
+		{
+			self::assertStringContainsString('Composer diagnostic', $e->getMessage());
+			rewind($stderr);
+			self::assertSame('Composer diagnostic', stream_get_contents($stderr));
+		}
+	}
+
 	public function testDockerHintIsSkippedWhenCommandOutputExplainsFailure(): void
 	{
 		$runner = new ProcessRunner(new BufferedOutput());

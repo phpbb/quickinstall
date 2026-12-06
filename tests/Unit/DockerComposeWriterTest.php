@@ -157,6 +157,23 @@ class DockerComposeWriterTest extends TestCase
 		self::assertStringContainsString('PDO zip zlib json mbstring', $dockerfile);
 	}
 
+	public function testBullseyeArchivesAreUsedForPhp74(): void
+	{
+		$project = new Project($this->createTempProjectRoot());
+		$project->init();
+		$writer = new DockerComposeWriter($project);
+
+		$legacy = $writer->write('legacy', $this->config(['php' => '7.4']));
+		$modern = $writer->write('modern', $this->config(['php' => '8.2']));
+		$dockerfile = file_get_contents($legacy['dockerfile']);
+
+		self::assertStringContainsString('https://archive.debian.org/debian bullseye main', $dockerfile);
+		self::assertStringContainsString('https://archive.debian.org/debian bullseye-updates main', $dockerfile);
+		self::assertStringContainsString('https://archive.debian.org/debian-security bullseye-security main', $dockerfile);
+		self::assertStringNotContainsString('Check-Valid-Until', $dockerfile);
+		self::assertStringNotContainsString('archive.debian.org', file_get_contents($modern['dockerfile']));
+	}
+
 	public function testQuotesYamlSignificantInstallerValues(): void
 	{
 		$root = $this->createTempProjectRoot();
