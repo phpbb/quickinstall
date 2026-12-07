@@ -277,7 +277,8 @@ class ApplicationTest extends TestCase
 		$project = new Project($root);
 		$project->init();
 		$sourcePath = $project->sourcePath($version);
-		mkdir($sourcePath, 0775, true);
+		mkdir($sourcePath . '/vendor', 0775, true);
+		file_put_contents($sourcePath . '/vendor/autoload.php', '<?php');
 		file_put_contents($sourcePath . '/common.php', '<?php');
 		$project->writeJson('sources.json', [
 			$version => [

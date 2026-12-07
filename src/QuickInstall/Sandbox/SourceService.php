@@ -33,7 +33,7 @@ class SourceService
 		{
 			$sourceKey = $source['source_key'] ?? $key;
 			$source['source_key'] = $sourceKey;
-			$source['downloaded'] = is_file(($source['path'] ?? '') . '/common.php');
+			$source['downloaded'] = SourceProvider::isDownloaded($source['path'] ?? '', $source['type'] ?? '');
 			$source['used_by'] = $usage[$sourceKey] ?? [];
 			$sources[] = $source;
 		}

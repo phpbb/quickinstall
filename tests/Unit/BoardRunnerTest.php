@@ -260,6 +260,64 @@ class BoardRunnerTest extends TestCase
 		self::assertSame([['demo', 'development']], $runner->seedIfNeededRuns);
 	}
 
+	/** @dataProvider dockerfileLineEndingsProvider */
+	public function testStartUpdatesTheOriginalPhp74DockerfileOnce(string $lineEnding): void
+	{
+		[$project] = $this->projectWithBoard(['php' => '7.4']);
+		$this->writeCompose($project);
+		$path = $project->runtimePath('demo') . '/Dockerfile';
+		$originalDockerfile = <<<'DOCKERFILE'
+ARG PHP_VERSION=8.1
+FROM php:${PHP_VERSION}-apache
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git unzip libonig-dev libpq-dev libsodium-dev libzip-dev zlib1g-dev \
+    && docker-php-ext-install mbstring zip \
+    && if ! php -m | grep -qi '^sodium$'; then docker-php-ext-install sodium; fi \
+    && docker-php-ext-install mysqli pdo_mysql \
+    && a2enmod rewrite \
+    && for extension in PDO zip zlib sodium json mbstring; do php -m | grep -qi "^${extension}$"; done \
+    && rm -rf /var/lib/apt/lists/*
+
+DOCKERFILE;
+		$originalDockerfile = str_replace(["\r\n", "\r"], "\n", $originalDockerfile);
+		file_put_contents($path, str_replace("\n", $lineEnding, $originalDockerfile));
+		$runner = new TestBoardRunner($project);
+
+		$runner->start('demo');
+
+		$dockerfile = file_get_contents($path);
+		self::assertStringContainsString('https://archive.debian.org/debian-security bullseye-security main', $dockerfile);
+		self::assertStringNotContainsString("\r", $dockerfile);
+		self::assertSame("services:\n  web:\n", file_get_contents($project->composePath('demo')));
+		touch($path, 946684800);
+		$runner->start('demo');
+		clearstatcache(true, $path);
+		self::assertSame(946684800, filemtime($path));
+		self::assertSame($dockerfile, file_get_contents($path));
+	}
+
+	public function dockerfileLineEndingsProvider(): array
+	{
+		return [
+			'LF' => ["\n"],
+			'CRLF' => ["\r\n"],
+		];
+	}
+
+	public function testStartPreservesACustomPhp74Dockerfile(): void
+	{
+		[$project] = $this->projectWithBoard(['php' => '7.4']);
+		$this->writeCompose($project);
+		$path = $project->runtimePath('demo') . '/Dockerfile';
+		$dockerfile = "FROM php:7.4-apache\nRUN apt-get update\n";
+		file_put_contents($path, $dockerfile);
+
+		(new TestBoardRunner($project))->start('demo');
+
+		self::assertSame($dockerfile, file_get_contents($path));
+	}
+
 	public function testStartUsesLoopbackHealthUrlWhenAvailable(): void
 	{
 		[$project] = $this->projectWithBoard([

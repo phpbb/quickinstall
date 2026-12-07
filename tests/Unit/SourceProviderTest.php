@@ -5,6 +5,7 @@ namespace QuickInstall\Tests\Unit;
 use PHPUnit\Framework\TestCase;
 use QuickInstall\Sandbox\Project;
 use QuickInstall\Sandbox\SourceProvider;
+use QuickInstall\Sandbox\SourceService;
 use QuickInstall\Tests\Support\TempProjectTrait;
 
 class SourceProviderTest extends TestCase
@@ -105,6 +106,95 @@ class SourceProviderTest extends TestCase
 		self::assertContains('phpbb/phpbb', $provider->runs[0]['command']);
 		self::assertContains('3.3.19', $provider->runs[0]['command']);
 		self::assertSame(dirname($project->sourcePath('3.3.19')), $provider->runs[0]['cwd']);
+		self::assertCount(1, $provider->runs);
+		self::assertFileExists($project->sourcePath('3.3.19') . '/vendor/autoload.php');
+	}
+
+	public function testEnsureRepairsIncompleteComposerCacheWithLegacyPlugin(): void
+	{
+		$project = $this->project();
+		$this->addDownloadedSource($project, '3.3.5', '^7.1.3', ['php' => '7.4']);
+		$path = $project->sourcePath('3.3.5');
+		unlink($path . '/vendor/autoload.php');
+		file_put_contents($path . '/partial.txt', 'old source');
+		$service = new SourceService($project);
+		self::assertFalse($service->list()[0]['downloaded']);
+
+		$provider = new LegacyPluginSourceProvider($project);
+		$source = $provider->ensure('3.3.5');
+
+		self::assertSame($path, $source['path']);
+		self::assertSame('7.4', $source['php']);
+		self::assertFileExists($path . '/vendor/autoload.php');
+		self::assertFileDoesNotExist($path . '/partial.txt');
+		self::assertSame($provider->lock, file_get_contents($path . '/composer.lock'));
+		self::assertSame(['composer-bin', 'config', '--no-interaction', 'allow-plugins.composer/package-versions-deprecated', 'true'], $provider->runs[1]['command']);
+		self::assertSame(['composer-bin', 'install', '--no-interaction', '--ignore-platform-reqs'], $provider->runs[2]['command']);
+		self::assertSame($provider->runs[0]['command'][3], $provider->runs[1]['cwd']);
+		self::assertSame($provider->runs[1]['cwd'], $provider->runs[2]['cwd']);
+		self::assertDirectoryDoesNotExist($provider->runs[1]['cwd']);
+		self::assertTrue($service->list()[0]['downloaded']);
+
+		$provider->ensure('3.3.5');
+		self::assertCount(3, $provider->runs);
+	}
+
+	/** @dataProvider unsupportedComposerRecoveryProvider */
+	public function testFetchDoesNotRetryOtherComposerFailures(array $config, bool $hasPlugin, string $error): void
+	{
+		$project = $this->project();
+		$provider = new LegacyPluginSourceProvider($project);
+		$provider->config = $config;
+		$provider->hasPlugin = $hasPlugin;
+		$provider->createError = $error;
+
+		try
+		{
+			$provider->ensure('3.3.5');
+			self::fail('Failed Composer command was accepted');
+		}
+		catch (\RuntimeException $e)
+		{
+			self::assertSame($error, $e->getMessage());
+		}
+
+		self::assertCount(1, $provider->runs);
+		self::assertDirectoryDoesNotExist($provider->runs[0]['command'][3]);
+		self::assertDirectoryDoesNotExist($project->sourcePath('3.3.5'));
+	}
+
+	public function unsupportedComposerRecoveryProvider(): array
+	{
+		return [
+			'explicit plugin denial' => [['allow-plugins' => false], true, LegacyPluginSourceProvider::LEGACY_ERROR],
+			'plugin absent from lock' => [[], false, LegacyPluginSourceProvider::LEGACY_ERROR],
+			'unrelated failure' => [[], true, 'Composer download failed'],
+		];
+	}
+
+	public function testFailedLegacyComposerRetryKeepsExistingCache(): void
+	{
+		$project = $this->project();
+		$this->addDownloadedSource($project, '3.3.5');
+		$path = $project->sourcePath('3.3.5');
+		unlink($path . '/vendor/autoload.php');
+		$provider = new LegacyPluginSourceProvider($project);
+		$provider->failInstall = true;
+
+		try
+		{
+			$provider->ensure('3.3.5');
+			self::fail('Failed Composer retry was accepted');
+		}
+		catch (\RuntimeException $e)
+		{
+			self::assertSame('Composer install failed', $e->getMessage());
+		}
+
+		self::assertCount(3, $provider->runs);
+		self::assertDirectoryDoesNotExist($provider->runs[2]['cwd']);
+		self::assertFileExists($path . '/common.php');
+		self::assertFileDoesNotExist($path . '/vendor/autoload.php');
 	}
 
 	public function testFetchComposerNormalizesLegacyPackageVersionsMetadata(): void
@@ -319,7 +409,8 @@ class SourceProviderTest extends TestCase
 	private function addDownloadedSource(Project $project, string $key, string $phpRequirement = '>=7.4', array $overrides = [], ?string $phpbbVersion = null): void
 	{
 		$sourcePath = $project->sourcePath($key);
-		mkdir($sourcePath, 0775, true);
+		mkdir($sourcePath . '/vendor', 0775, true);
+		file_put_contents($sourcePath . '/vendor/autoload.php', '<?php');
 		file_put_contents($sourcePath . '/common.php', '<?php');
 		file_put_contents($sourcePath . '/composer.json', json_encode(['require' => ['php' => $phpRequirement]]));
 		if ($phpbbVersion !== null)
@@ -371,9 +462,16 @@ class TestSourceProvider extends SourceProvider
 		return array_merge(['composer-bin'], $arguments);
 	}
 
-	protected function run(array $command, string $cwd): void
+	protected function run(array $command, string $cwd, bool $includeStreamedDiagnostics = false): void
 	{
 		$this->runs[] = ['command' => $command, 'cwd' => $cwd];
+		if (($command[1] ?? '') === 'create-project')
+		{
+			$target = $command[3];
+			mkdir($target . '/vendor', 0775, true);
+			file_put_contents($target . '/common.php', '<?php');
+			file_put_contents($target . '/vendor/autoload.php', '<?php');
+		}
 		if (($command[0] ?? '') === 'git')
 		{
 			$target = end($command);
@@ -390,11 +488,47 @@ class TestSourceProvider extends SourceProvider
 	}
 }
 
+class LegacyPluginSourceProvider extends TestSourceProvider
+{
+	public const LEGACY_ERROR = "Your composer.lock was generated before\n  the allow-plugins security feature was introduced";
+
+	public array $config = [];
+	public bool $hasPlugin = true;
+	public string $createError = self::LEGACY_ERROR;
+	public bool $failInstall = false;
+	public string $lock;
+
+	protected function run(array $command, string $cwd, bool $includeStreamedDiagnostics = false): void
+	{
+		$this->runs[] = ['command' => $command, 'cwd' => $cwd];
+		if ($command[1] === 'create-project')
+		{
+			$target = $command[3];
+			mkdir($target, 0775, true);
+			file_put_contents($target . '/common.php', '<?php');
+			file_put_contents($target . '/composer.json', json_encode(['name' => 'phpbb/phpbb', 'config' => (object) $this->config]));
+			$packages = $this->hasPlugin ? [['name' => 'composer/package-versions-deprecated', 'type' => 'composer-plugin']] : [];
+			$this->lock = json_encode(['packages' => $packages]);
+			file_put_contents($target . '/composer.lock', $this->lock);
+			throw new \RuntimeException($this->createError);
+		}
+		if ($command[1] === 'install')
+		{
+			if ($this->failInstall)
+			{
+				throw new \RuntimeException('Composer install failed');
+			}
+			mkdir($cwd . '/vendor', 0775, true);
+			file_put_contents($cwd . '/vendor/autoload.php', '<?php');
+		}
+	}
+}
+
 class CompatibilitySourceProvider extends TestSourceProvider
 {
-	protected function run(array $command, string $cwd): void
+	protected function run(array $command, string $cwd, bool $includeStreamedDiagnostics = false): void
 	{
-		parent::run($command, $cwd);
+		parent::run($command, $cwd, $includeStreamedDiagnostics);
 		if (($command[1] ?? '') === 'create-project')
 		{
 			$this->addLegacyComposerMetadata($command[3]);
@@ -435,6 +569,8 @@ class RefreshingSourceProvider extends SourceProvider
 	{
 		$this->refresh++;
 		mkdir($source['path'] . '/install', 0775, true);
+		mkdir($source['path'] . '/vendor', 0775, true);
+		file_put_contents($source['path'] . '/vendor/autoload.php', '<?php');
 		file_put_contents($source['path'] . '/common.php', '<?php');
 		file_put_contents($source['path'] . '/composer.json', json_encode(['require' => ['php' => '^8.2']]));
 		file_put_contents($source['path'] . '/install/phpbbcli.php', "<?php\ndefine('PHPBB_VERSION', '4.0.0-a3-dev');\n");
@@ -463,6 +599,8 @@ class AdvancingReleaseSourceProvider extends SourceProvider
 		$this->fetches++;
 		$version = $source['constraint'];
 		mkdir($source['path'] . '/install', 0775, true);
+		mkdir($source['path'] . '/vendor', 0775, true);
+		file_put_contents($source['path'] . '/vendor/autoload.php', '<?php');
 		file_put_contents($source['path'] . '/common.php', '<?php');
 		file_put_contents($source['path'] . '/composer.json', json_encode(['require' => ['php' => '^8.1']]));
 		file_put_contents($source['path'] . '/install/phpbbcli.php', "<?php\ndefine('PHPBB_VERSION', '$version');\n");

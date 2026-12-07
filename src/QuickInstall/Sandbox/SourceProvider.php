@@ -16,6 +16,8 @@ use RuntimeException;
 /** Resolves, downloads, validates, and registers Composer or Git phpBB sources. */
 class SourceProvider
 {
+	private const LEGACY_COMPOSER_PLUGIN = 'composer/package-versions-deprecated';
+
 	private Project $project;
 	private Output $output;
 	private ProcessRunner $processRunner;
@@ -25,6 +27,13 @@ class SourceProvider
 		$this->project = $project;
 		$this->output = $output ?: new BufferedOutput();
 		$this->processRunner = $processRunner ?: new ProcessRunner($this->output);
+	}
+
+	/** Checks whether the source is ready to copy into a board. */
+	public static function isDownloaded(string $path, string $type): bool
+	{
+		return $path !== '' && is_file($path . '/common.php')
+			&& ($type !== 'composer' || is_file($path . '/vendor/autoload.php'));
 	}
 
 	/** Registers source metadata; downloading is deferred unless resolution is floating. */
@@ -122,7 +131,7 @@ class SourceProvider
 
 		$source = $sources[$selection['source_key']];
 		$source = $this->withSelectionDefaults($source, $selection);
-		if (!file_exists($source['path'] . '/common.php'))
+		if (!self::isDownloaded($source['path'], $source['type'] ?? ''))
 		{
 			$this->output->write("Fetching phpBB source: $version\n");
 			$this->fetch($source);
@@ -139,7 +148,7 @@ class SourceProvider
 		$source += [
 			'path' => $this->project->sourcePath($source['source_key']),
 		];
-		if (!file_exists($source['path'] . '/common.php'))
+		if (!self::isDownloaded($source['path'], $source['type'] ?? ''))
 		{
 			$this->output->write("Fetching phpBB source: {$source['source_key']}\n");
 			$this->fetch($source);
@@ -176,7 +185,7 @@ class SourceProvider
 			{
 				$resolvedKey = $this->sourceKey($resolvedVersion);
 				$resolvedPath = $this->project->sourcePath($resolvedKey);
-				if (is_file($resolvedPath . '/common.php'))
+			if (self::isDownloaded($resolvedPath, $source['type']))
 				{
 					if (!isset($sources[$resolvedKey]))
 					{
@@ -219,7 +228,7 @@ class SourceProvider
 		$refreshExisting = $selection['constraint'] === 'dev-master';
 		$actualKey = $this->sourceKey($actualVersion);
 		$actualPath = $this->project->sourcePath($actualKey);
-		$this->publishSource($tempSource['path'], $actualPath, $refreshExisting);
+		$this->publishSource($tempSource['path'], $actualPath, $source['type'], $refreshExisting);
 
 		$sources = $this->project->readJson('sources.json', []);
 		$record = $this->recordForResolvedSource($source, $selection, $version, $actualVersion, $actualKey, $actualPath);
@@ -236,9 +245,9 @@ class SourceProvider
 	}
 
 	/** Publishes a complete source tree, preserving the previous tree on failure. */
-	protected function publishSource(string $temporaryPath, string $actualPath, bool $replace): void
+	protected function publishSource(string $temporaryPath, string $actualPath, string $type, bool $replace): void
 	{
-		if (!$replace && is_dir($actualPath) && file_exists($actualPath . '/common.php'))
+		if (!$replace && self::isDownloaded($actualPath, $type))
 		{
 			$this->project->deleteTree($temporaryPath);
 			return;
@@ -322,7 +331,7 @@ class SourceProvider
 		];
 	}
 
-	/** Downloads into a temporary sibling and publishes only a complete source tree. */
+	/** Fetches a source, staging Composer projects until installation completes. */
 	public function fetch(array $source): void
 	{
 		$path = $source['path'];
@@ -332,19 +341,18 @@ class SourceProvider
 			throw new RuntimeException("Unable to create source directory: $parent");
 		}
 
-		if (is_dir($path) && $this->hasFiles($path))
+		if (self::isDownloaded($path, $source['type']))
 		{
-			if (file_exists($path . '/common.php'))
-			{
-				return;
-			}
-
-			$this->output->write("Removing incomplete source path: $path\n");
-			$this->project->deleteTree($path);
+			return;
 		}
 
 		if ($source['type'] === 'git')
 		{
+			if (is_dir($path) && $this->hasFiles($path))
+			{
+				$this->output->write("Removing incomplete source path: $path\n");
+				$this->project->deleteTree($path);
+			}
 			$url = $source['url'] ?: 'https://github.com/phpbb/phpbb.git';
 			$this->run([
 				'git',
@@ -363,30 +371,73 @@ class SourceProvider
 			return;
 		}
 
-		if (is_dir($path))
+		$temporaryPath = $path . '-tmp-' . bin2hex(random_bytes(8));
+		try
 		{
-			error_clear_last();
-			if (!@rmdir($path) && is_dir($path))
+			$this->installComposerSource($temporaryPath, $source['constraint'] ?? null);
+			if (!self::isDownloaded($temporaryPath, 'composer'))
 			{
-				throw new RuntimeException("Unable to remove empty source directory: $path" . $this->lastFilesystemError());
+				throw new RuntimeException("Composer did not install a complete phpBB source: $path");
+			}
+			ComposerMetadataCompatibility::normalizePackageVersions($temporaryPath);
+			$this->publishSource($temporaryPath, $path, 'composer', false);
+		}
+		finally
+		{
+			$this->project->deleteTree($temporaryPath);
+		}
+	}
+
+	private function installComposerSource(string $path, ?string $constraint): void
+	{
+		$arguments = ['create-project', 'phpbb/phpbb', $path];
+		if ($constraint !== null && $constraint !== '')
+		{
+			$arguments[] = $constraint;
+		}
+		$installOptions = ['--no-interaction', '--ignore-platform-reqs'];
+
+		try
+		{
+			$this->run($this->composerCommand(array_merge($arguments, $installOptions)), dirname($path), true);
+		}
+		catch (RuntimeException $e)
+		{
+			if (!preg_match('/Your composer\.lock was generated before\s+the allow-plugins security feature/', $e->getMessage())
+				|| !$this->usesLegacyComposerPlugin($path))
+			{
+				throw $e;
+			}
+
+			$this->output->write("Retrying dependency installation with explicit permission for " . self::LEGACY_COMPOSER_PLUGIN . "\n");
+			$this->run($this->composerCommand(['config', '--no-interaction', 'allow-plugins.' . self::LEGACY_COMPOSER_PLUGIN, 'true']), $path);
+			$this->run($this->composerCommand(array_merge(['install'], $installOptions)), $path);
+		}
+	}
+
+	private function usesLegacyComposerPlugin(string $path): bool
+	{
+		if (!is_file($path . '/composer.json') || !is_file($path . '/composer.lock'))
+		{
+			return false;
+		}
+		$manifest = json_decode((string) file_get_contents($path . '/composer.json'), true);
+		$lock = json_decode((string) file_get_contents($path . '/composer.lock'), true);
+		if (($manifest['name'] ?? '') !== 'phpbb/phpbb' || !is_array($manifest['config'] ?? [])
+			|| array_key_exists('allow-plugins', $manifest['config'] ?? []) || !is_array($lock['packages'] ?? null))
+		{
+			return false;
+		}
+
+		foreach ($lock['packages'] as $package)
+		{
+			if (($package['name'] ?? '') === self::LEGACY_COMPOSER_PLUGIN && ($package['type'] ?? '') === 'composer-plugin')
+			{
+				return true;
 			}
 		}
 
-		$command = $this->composerCommand([
-			'create-project',
-			'phpbb/phpbb',
-			$path,
-			'--no-interaction',
-			'--ignore-platform-reqs',
-		]);
-		if (!empty($source['constraint']))
-		{
-			$insertAt = count($command) - 2;
-			array_splice($command, $insertAt, 0, [$source['constraint']]);
-		}
-
-		$this->run($command, dirname($path));
-		ComposerMetadataCompatibility::normalizePackageVersions($path);
+		return false;
 	}
 
 	protected function normalizeGitSourceRoot(string $path): void
@@ -706,11 +757,11 @@ class SourceProvider
 		return null;
 	}
 
-	protected function run(array $command, string $cwd): void
+	protected function run(array $command, string $cwd, bool $includeStreamedDiagnostics = false): void
 	{
 		try
 		{
-			$this->processRunner->run($command, $cwd);
+			$this->processRunner->run($command, $cwd, $includeStreamedDiagnostics);
 		}
 		catch (RuntimeException $e)
 		{
